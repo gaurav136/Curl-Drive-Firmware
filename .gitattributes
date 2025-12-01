@@ -1,0 +1,33 @@
+# Force all text files to use LF line endings
+* text eol=lf
+
+# Treat firmware binaries as binary (do not modify)
+*.bin binary
+*.hex binary
+*.elf binary
+*.a binary
+*.o binary
+
+# Images remain binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+
+# STM32CubeIDE project files (keep LF)
+*.project text
+*.cproject text
+*.ioc text
+
+# C/C++ source files (LF enforced)
+*.c text
+*.h text
+*.cpp text
+*.hpp text
+*.ld text
+*.s text
+*.txt text
+*.md text
+*.sh text
+
+# Windows batch scripts can keep CRLF
+*.bat text eol=crlf
