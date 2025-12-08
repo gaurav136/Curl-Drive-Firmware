@@ -213,11 +213,8 @@ bool FDCANCommunication::recoverFromBusOff(void)
         return false;
     }
 
-    /* Wait for bus recovery (typically a few milliseconds) */
-    volatile uint32_t wait_count = 0U;
-    while ((hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U && wait_count < 1000000U) {
-        wait_count++;
-    }
+    /* Wait for bus recovery: sleep briefly instead of busy-waiting */
+    HAL_Delay(200);
 
     /* Restart FDCAN */
     if (HAL_FDCAN_Start(hfdcan) != HAL_OK) {
