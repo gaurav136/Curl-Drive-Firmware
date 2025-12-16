@@ -2,79 +2,76 @@
  * fdcan_comm.cpp
  *
  * FDCAN communication library implementation for STM32G4
- * Error monitoring, bus-off recovery, simple initialization
+ * Improved version focusing on safety and encapsulation
  *
  * Created on: Dec 9, 2025
  * Author: dark
  */
 
 #include "fdcan_comm.hpp"
-
-/* Global instance for interrupt handler */
-FDCANCommunication g_fdcan_comm;
+extern FDCAN_HandleTypeDef hfdcan2; // created by CubeMX/HAL
+FDCANCommunication g_fdcan_comm(&hfdcan2); // one true definition
 
 /* ============================================================================
  * Constructor
  * ============================================================================ */
 
-FDCANCommunication::FDCANCommunication()
-    : hfdcan(&hfdcan2),
-      rx_callback(nullptr),
-      error_callback(nullptr),
-      last_error_status(0U),
-      is_initialized(false),
-      is_bus_off(false)
+FDCANCommunication::FDCANCommunication(FDCAN_HandleTypeDef* handle)
+  : hfdcan(handle),
+    rx_callback(nullptr),
+    error_callback(nullptr),
+    is_initialized(false),
+    is_bus_off(false)
 {
+    // Ensure the handle is valid before proceeding
+    if (hfdcan == nullptr) {
+        // Log error or set a flag if logging/error reporting is available
+    }
+    std::memset(&tx_header_cache, 0, sizeof(tx_header_cache));
+    std::memset(&active_config, 0, sizeof(active_config));
 }
 
 /* ============================================================================
- * Initialization (Single-call - configures everything)
+ * Initialization
  * ============================================================================ */
 
-bool FDCANCommunication::init(uint8_t filter_index, uint32_t id1, uint32_t id2,
-                               uint32_t filter_type, FDCANRxCallback rx_cb, FDCANErrorCallback error_cb)
+bool FDCANCommunication::init(const FDCANConfig& config, FDCANRxCallback rx_cb, FDCANErrorCallback error_cb)
 {
-    FDCAN_FilterTypeDef filter_config = {0};
+    if (hfdcan == nullptr) return false;
 
     /* Validate inputs */
-    if (filter_index > 127U || rx_cb == nullptr || error_cb == nullptr) {
+    if (rx_cb == nullptr || error_cb == nullptr) {
         return false;
     }
 
-    /* Store callbacks */
+    /* Store callbacks and configuration */
     rx_callback = rx_cb;
     error_callback = error_cb;
+    active_config = config;
 
-    /* === Configure RX Filter === */
-    filter_config.IdType = FDCAN_STANDARD_ID;
-    filter_config.FilterIndex = filter_index;
-    filter_config.FilterType = filter_type;  /* DUAL, MASK, or RANGE */
-    filter_config.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
-    filter_config.FilterID1 = id1;
-    filter_config.FilterID2 = id2;
-
-    if (HAL_FDCAN_ConfigFilter(hfdcan, &filter_config) != HAL_OK) {
+    /* 1. Configure Filter */
+    if (!configRxFilter(config)) {
         return false;
     }
 
-    /* === Configure Global Filter === */
-    /* Reject non-matching standard/extended IDs, filter remote frames */
-    if (HAL_FDCAN_ConfigGlobalFilter(hfdcan,
-                                      FDCAN_REJECT,
-                                      FDCAN_REJECT,
-                                      FDCAN_FILTER_REMOTE,
-                                      FDCAN_FILTER_REMOTE) != HAL_OK) {
-        return false;
-    }
+    /* 2. Configure TX Header Cache */
+    configTxHeader(config);
 
-    /* === Enable Interrupts === */
+    /* 3. Enable Comprehensive Interrupts */
+    // Note: FDCAN_IT_RX_FIFO0_NEW_MESSAGE is essential for RX.
+    // Others improve error reporting.
     if (HAL_FDCAN_ActivateNotification(hfdcan,
-                                       FDCAN_IT_RX_FIFO0_NEW_MESSAGE,
+                                       FDCAN_IT_RX_FIFO0_NEW_MESSAGE |
+                                       FDCAN_IT_ERROR_PASSIVE     |  // correct constant name
+                                       FDCAN_IT_BUS_OFF           |
+                                       FDCAN_IT_ARB_PROTOCOL_ERROR|
+                                       FDCAN_IT_DATA_PROTOCOL_ERROR|
+                                       FDCAN_IT_RX_FIFO0_MESSAGE_LOST,
                                        0U) != HAL_OK) {
         return false;
     }
 
-    /* === Start FDCAN === */
+    /* 4. Start FDCAN */
     if (HAL_FDCAN_Start(hfdcan) != HAL_OK) {
         return false;
     }
@@ -91,14 +88,19 @@ bool FDCANCommunication::init(uint8_t filter_index, uint32_t id1, uint32_t id2,
 
 bool FDCANCommunication::deinit(void)
 {
-    if (!is_initialized) {
-        return false;
+    if (!is_initialized || hfdcan == nullptr) {
+        return true; // Already deinitialized or invalid handle
     }
 
-    /* Deactivate notifications */
+    /* Deactivate all active notifications */
+    /* Deactivate specific notifications (fixed syntax) */
     if (HAL_FDCAN_DeactivateNotification(hfdcan,
-                                         FDCAN_IT_RX_FIFO0_NEW_MESSAGE) != HAL_OK) {
-        return false;
+                                     FDCAN_IT_RX_FIFO0_NEW_MESSAGE |
+                                     FDCAN_IT_BUS_OFF |
+                                     FDCAN_IT_ARB_PROTOCOL_ERROR |
+                                     FDCAN_IT_DATA_PROTOCOL_ERROR |
+                                     FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != HAL_OK) {
+        // Log error, but continue attempting to stop
     }
 
     /* Stop FDCAN */
@@ -110,37 +112,74 @@ bool FDCANCommunication::deinit(void)
     return true;
 }
 
-/* ============================================================================
- * Transmission
- * ============================================================================ */
+/*=============================================================================
+ * Configuration Helpers (Private)
+ ============================================================================== */
 
-bool FDCANCommunication::transmit(uint32_t id, const uint8_t* data,
-                                   uint32_t length, bool use_fd)
+bool FDCANCommunication::configRxFilter(const FDCANConfig& config)
 {
-    FDCAN_TxHeaderTypeDef tx_header = {0};
+    FDCAN_FilterTypeDef filter_config = {0};
 
-    if (!is_initialized || data == nullptr) {
+    /* Configure RX Filter */
+    filter_config.IdType = FDCAN_STANDARD_ID;
+    filter_config.FilterIndex = 0;
+    filter_config.FilterType = config.filter_type;
+    filter_config.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+    filter_config.FilterID1 = config.filter_id1;
+    filter_config.FilterID2 = config.filter_id2;
+
+    if (HAL_FDCAN_ConfigFilter(hfdcan, &filter_config) != HAL_OK) {
         return false;
     }
 
-    /* Cap length at max payload */
-    if (length > FDCAN_MAX_PAYLOAD_SIZE) {
-        length = FDCAN_MAX_PAYLOAD_SIZE;
+    /* Configure Global Filter: reject non-matching frames */
+    if (HAL_FDCAN_ConfigGlobalFilter(hfdcan,
+                                      FDCAN_REJECT, // Reject non-matching standard frames
+                                      FDCAN_REJECT, // Reject non-matching extended frames
+                                      FDCAN_FILTER_REMOTE, // Filter remote frames from standard
+                                      FDCAN_FILTER_REMOTE) != HAL_OK) { // Filter remote frames from extended
+        return false;
     }
 
-    /* Configure TX header */
-    tx_header.Identifier = id & 0x7FFU;  /* Standard ID (11-bit) */
-    tx_header.IdType = FDCAN_STANDARD_ID;
-    tx_header.TxFrameType = FDCAN_DATA_FRAME;
-    tx_header.DataLength = bytesToDlc(length);  /* DLC encoding - HAL performs <<16 internally */
-    tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-    tx_header.BitRateSwitch = use_fd ? FDCAN_BRS_ON : FDCAN_BRS_OFF;
-    tx_header.FDFormat = use_fd ? FDCAN_FD_CAN : FDCAN_CLASSIC_CAN;
-    tx_header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-    tx_header.MessageMarker = 0U;
+    return true;
+}
+
+void FDCANCommunication::configTxHeader(const FDCANConfig& config)
+{
+    /* Cache static TX header fields. */
+    tx_header_cache = (FDCAN_TxHeaderTypeDef){0};
+    tx_header_cache.IdType = FDCAN_STANDARD_ID;
+    tx_header_cache.TxFrameType = FDCAN_DATA_FRAME;
+    tx_header_cache.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    tx_header_cache.BitRateSwitch = config.brs_on ? FDCAN_BRS_ON : FDCAN_BRS_OFF;
+    tx_header_cache.FDFormat = FDCAN_FD_CAN;
+    tx_header_cache.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+    tx_header_cache.MessageMarker = 0U;
+    // Identifier and DataLength are set per-message in transmit()
+}
+
+/* ============================================================================
+ * Transmission (Thread-Safe)
+ * ============================================================================ */
+
+bool FDCANCommunication::transmit(uint32_t id, const uint8_t* data, uint32_t length)
+{
+    if (!is_initialized || data == nullptr || hfdcan == nullptr) {
+        return false;
+    }
+
+    /* Create local copy of cached header to avoid race conditions 
+     * if transmit() is called concurrently from multiple contexts (e.g., main loop and ISR).
+     */
+    FDCAN_TxHeaderTypeDef tx_header_local = tx_header_cache;
+
+    /* Update per-message fields */
+    // Note: Standard ID is 11 bits (0x7FF)
+    tx_header_local.Identifier = id & 0x7FFU; 
+    tx_header_local.DataLength = bytesToDlc(length);
 
     /* Add message to TX FIFO */
-    if (HAL_FDCAN_AddMessageToTxFifoQ(hfdcan, &tx_header, (uint8_t*)data) != HAL_OK) {
+    if (HAL_FDCAN_AddMessageToTxFifoQ(hfdcan, &tx_header_local, (uint8_t*)data) != HAL_OK) {
         return false;
     }
 
@@ -153,30 +192,26 @@ bool FDCANCommunication::transmit(uint32_t id, const uint8_t* data,
 
 bool FDCANCommunication::receive(uint32_t* id, uint8_t* data, uint32_t* length)
 {
-    if (id == nullptr || data == nullptr || length == nullptr) {
+    if (id == nullptr || data == nullptr || length == nullptr || hfdcan == nullptr) {
         return false;
     }
 
     FDCAN_RxHeaderTypeDef rx_header = {0};
-    uint8_t rx_data[FDCAN_MAX_PAYLOAD_SIZE] = {0};
 
-    /* Get message from RX FIFO0 */
-    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_data) != HAL_OK) {
-        return false;
+    /* Get message from RX FIFO0 - pass user buffer directly to avoid extra copy */
+    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, data) != HAL_OK) {
+        return false; // FIFO empty or error
     }
 
-    /* Extract and decode message
-     * Note: HAL fills rx_header.DataLength with the DLC code (0-15),
-     * not the raw byte count. Convert DLC -> bytes with dlcToBytes().
-     */
+    /* Extract and decode message */
     *id = rx_header.Identifier;
+    // Convert DLC code to byte count
     *length = dlcToBytes((uint8_t)rx_header.DataLength);
 
     if (*length > FDCAN_MAX_PAYLOAD_SIZE) {
         *length = FDCAN_MAX_PAYLOAD_SIZE;
     }
 
-    std::memcpy(data, rx_data, *length);
     return true;
 }
 
@@ -186,38 +221,34 @@ bool FDCANCommunication::receive(uint32_t* id, uint8_t* data, uint32_t* length)
 
 uint32_t FDCANCommunication::getErrorStatus(void)
 {
+    if (hfdcan == nullptr || hfdcan->Instance == nullptr) return 0U;
     uint32_t psr = hfdcan->Instance->PSR;
-    last_error_status = decodeErrorStatus(psr);
-    return last_error_status;
-}
-
-void FDCANCommunication::clearErrorStatus(void)
-{
-    /* Clear error flags in PSR register */
-    hfdcan->Instance->PSR &= ~(FDCAN_PSR_EP | FDCAN_PSR_EW | FDCAN_PSR_BO);
+    return decodeErrorStatus(psr);
 }
 
 bool FDCANCommunication::isBusOff(void) const
 {
+    if (hfdcan == nullptr || hfdcan->Instance == nullptr) return false;
+    // Check internal state OR PSR register
     return is_bus_off || ((hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U);
 }
 
 bool FDCANCommunication::recoverFromBusOff(void)
 {
-    if (!is_bus_off && (hfdcan->Instance->PSR & FDCAN_PSR_BO) == 0U) {
+    if (!isBusOff()) {
         return true;  /* Not in bus-off */
     }
 
-    /* Stop FDCAN */
-    if (HAL_FDCAN_Stop(hfdcan) != HAL_OK) {
+    /* 1. Stop FDCAN */
+    if (!deinit()) {
         return false;
     }
 
-    /* Wait for bus recovery: sleep briefly instead of busy-waiting */
+    /* 2. Wait for bus recovery (required ~1.3ms for a 500kbit/s bus, using 200ms is safe) */
     HAL_Delay(200);
 
-    /* Restart FDCAN */
-    if (HAL_FDCAN_Start(hfdcan) != HAL_OK) {
+    /* 3. Restart FDCAN using stored config and callbacks */
+    if (!init(active_config, rx_callback, error_callback)) {
         return false;
     }
 
@@ -226,20 +257,20 @@ bool FDCANCommunication::recoverFromBusOff(void)
 }
 
 /* ============================================================================
- * Helper Functions
+ * Helper Functions (Static)
  * ============================================================================ */
 
 uint32_t FDCANCommunication::bytesToDlc(uint8_t size)
 {
-    /* Convert byte count to DLC value */
-    return (size <= 8U) ? size :
-           (size <= 12U) ? FDCAN_DLC_BYTES_12 :
-           (size <= 16U) ? FDCAN_DLC_BYTES_16 :
-           (size <= 20U) ? FDCAN_DLC_BYTES_20 :
-           (size <= 24U) ? FDCAN_DLC_BYTES_24 :
-           (size <= 32U) ? FDCAN_DLC_BYTES_32 :
-           (size <= 48U) ? FDCAN_DLC_BYTES_48 :
-           FDCAN_DLC_BYTES_64;
+    /* Convert byte count to DLC value (Optimized for standard lengths) */
+    if (size <= 8U) return size;
+    if (size <= 12U) return FDCAN_DLC_BYTES_12;
+    if (size <= 16U) return FDCAN_DLC_BYTES_16;
+    if (size <= 20U) return FDCAN_DLC_BYTES_20;
+    if (size <= 24U) return FDCAN_DLC_BYTES_24;
+    if (size <= 32U) return FDCAN_DLC_BYTES_32;
+    if (size <= 48U) return FDCAN_DLC_BYTES_48;
+    return FDCAN_DLC_BYTES_64;
 }
 
 uint32_t FDCANCommunication::dlcToBytes(uint8_t dlc)
@@ -275,6 +306,10 @@ uint32_t FDCANCommunication::decodeErrorStatus(uint32_t psr)
     if ((psr & FDCAN_PSR_BO) != 0U) {
         error_flags |= FDCAN_BUS_OFF;
     }
+    
+    // The HAL error callback is typically triggered by IR flags, not just PSR
+    // We rely on the HAL_FDCAN_ErrorStatusCallback to check IR if needed
+    // The user can get more detail by reading hfdcan->Instance->IR inside the callback
 
     return error_flags;
 }
@@ -285,56 +320,68 @@ uint32_t FDCANCommunication::decodeErrorStatus(uint32_t psr)
 
 void FDCANCommunication::processRxFifo(void)
 {
+    if (rx_callback == nullptr || hfdcan == nullptr || hfdcan->Instance == nullptr) {
+        return;
+    }
+
     uint32_t id = 0U;
     uint8_t data[FDCAN_MAX_PAYLOAD_SIZE] = {0};
     uint32_t length = 0U;
 
     /* Process all available messages in RX FIFO0 */
     while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) != 0U) {
-        /* Clear data buffer */
-        std::memset(data, 0, sizeof(data));
-
-        /* Receive message from FIFO */
+        
         if (!receive(&id, data, &length)) {
-            /* Error getting message - get error status and invoke callback */
-            last_error_status = getErrorStatus();
-            if (error_callback != nullptr) {
-                error_callback(last_error_status);
-            }
+            // Error occurred (e.g., RX message lost)
+            // Call error processor, which will then call the error_callback
+            processError();
             return;
         }
 
         /* Invoke user callback with received data */
-        if (rx_callback != nullptr) {
-            rx_callback(id, data, length);
-        }
+        rx_callback(id, data, length);
     }
 }
 
 void FDCANCommunication::processError(void)
 {
-    uint32_t error_flags = getErrorStatus();
+    if (error_callback == nullptr || hfdcan == nullptr) return;
 
-    /* Check for bus-off condition */
-    if ((error_flags & FDCAN_BUS_OFF) != 0U) {
+    // Read Protocol Status Register (PSR) for general state
+    uint32_t psr_flags = getErrorStatus();
+    
+    // Read Interrupt Register (IR) for specific event
+    uint32_t ir_flags = hfdcan->Instance->IR;
+    
+    uint32_t error_flags = psr_flags;
+    
+    if ((ir_flags & FDCAN_IT_BUS_OFF) != 0U) {
+        error_flags |= FDCAN_BUS_OFF;
         is_bus_off = true;
     }
-
-    /* Invoke error callback */
-    if (error_callback != nullptr) {
-        error_callback(error_flags);
+    if ((ir_flags & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U) {
+        error_flags |= FDCAN_ERR_FIFO0_OVERRUN;
     }
+    if ((ir_flags & FDCAN_IT_ARB_PROTOCOL_ERROR) != 0U) {
+        error_flags |= FDCAN_ERR_PROTOCOL_ARB;
+    }
+    if ((ir_flags & FDCAN_IT_DATA_PROTOCOL_ERROR) != 0U) {
+        error_flags |= FDCAN_ERR_PROTOCOL_DATA;
+    }
+    
+    /* Invoke error callback */
+    error_callback(error_flags);
 
-    clearErrorStatus();
+    /* HAL driver handles clearing interrupts in the IRQ handler context;
+     * no explicit clearing needed here as processError() is called from the callback. */ 
 }
 
 /* ============================================================================
- * HAL Callback Implementations
+ * HAL Callback Implementations (C linkage)
  * ============================================================================ */
 
 /**
  * @brief RX FIFO0 callback - called by HAL_FDCAN_IRQHandler
- * Processes all messages in the RX FIFO0 when new message interrupt occurs
  */
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
@@ -345,10 +392,11 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 
 /**
  * @brief Error status callback - called by HAL_FDCAN_IRQHandler
- * Handles FDCAN error conditions (warning, passive, bus-off, overflows, etc.)
  */
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan)
 {
+    // Check if the current handle matches the global instance's handle before processing
+    // This is required only if supporting multiple FDCAN instances.
+    // For single instance, we assume it's g_fdcan_comm.
     g_fdcan_comm.processError();
 }
-

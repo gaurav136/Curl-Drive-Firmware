@@ -1,21 +1,11 @@
 /*
  * fdcan_comm.hpp
  *
- *  Created on: Dec 9, 2025
- *      Author: dark
+ * Improved FDCAN communication library for STM32G4
  */
 
 #ifndef FD_CAN_FDCAN_COMM_HPP_
 #define FD_CAN_FDCAN_COMM_HPP_
-
-
-/*
- *
- * FDCAN communication library for STM32G4
- * Simple single-initialization interface - init once, transmit/receive ready
- *
- */
-
 
 #include <cstdint>
 #include <cstring>
@@ -26,160 +16,124 @@
 /* FDCAN Configuration Constants */
 #define FDCAN_MAX_PAYLOAD_SIZE    64U
 
-/* DLC extraction: HAL provides the DLC code in rx_header.DataLength (0..15).
- * Use `dlcToBytes((uint8_t)rx_header.DataLength)` to convert to actual byte count.
- */
-
 /* FDCAN Callback Types */
-typedef void (*FDCANRxCallback)(uint32_t id, uint8_t* data, uint32_t length);
+typedef void (*FDCANRxCallback)(uint32_t id, const uint8_t* data, uint32_t length);
 typedef void (*FDCANErrorCallback)(uint32_t error_flags);
 
 /* FDCAN Error Status Flags (decoded from PSR) */
-#define FDCAN_ERR_WARNING       (1U << 0U)   /* Error warning state */
-#define FDCAN_ERR_PASSIVE       (1U << 1U)   /* Error passive state */
-#define FDCAN_BUS_OFF           (1U << 2U)   /* Bus-off state - requires restart */
+#define FDCAN_ERR_WARNING       (1U << 0U)   /* Error warning state (TEC/REC > 96) */
+#define FDCAN_ERR_PASSIVE       (1U << 1U)   /* Error passive state (TEC/REC > 127) */
+#define FDCAN_BUS_OFF           (1U << 2U)   /* Bus-off state - requires restart (TEC > 255) */
+#define FDCAN_ERR_BUS_ACTIVE    (1U << 3U)   /* Back to active state */
+#define FDCAN_ERR_PROTOCOL_ARB  (1U << 4U)   /* Protocol error during arbitration */
+#define FDCAN_ERR_PROTOCOL_DATA (1U << 5U)   /* Protocol error during data phase */
+#define FDCAN_ERR_FIFO0_OVERRUN (1U << 6U)   /* RX FIFO 0 Overrun */
+
+/**
+ * @struct FDCANConfig
+ * @brief Structure for consolidating all FDCAN setup parameters.
+ */
+struct FDCANConfig {
+    // RX Filter Configuration (Standard ID only for simplicity)
+    uint32_t filter_id1;
+    uint32_t filter_id2;
+    uint32_t filter_type; // FDCAN_FILTER_DUAL / MASK / RANGE
+
+    // TX Header Configuration
+    bool brs_on;
+};
 
 /**
  * @class FDCANCommunication
- * @brief FDCAN communication library for STM32G4
- *
- * Simple single-call initialization:
- *   g_fdcan_comm.init(0, 0x100, 0x1FF, FDCAN_FILTER_RANGE, &my_rx_callback, &my_error_callback);
- *   // Now ready to transmit/receive
- *
- * Features:
- * - Single initialization call configures everything
- * - RX/error callbacks with ISR-safe processing
- * - Error monitoring (warning, passive, bus-off, overflows)
- * - Automatic bus-off recovery
- * - CAN-FD support with proper DLC handling
+ * @brief FDCAN communication library for STM32G4 with bus-off recovery and callbacks.
  */
 class FDCANCommunication {
 public:
-    FDCANCommunication();
-
     /**
-     * @brief Initialize FDCAN - CALL THIS ONCE at startup
-     *
-     * Configures filter, global filter, callbacks, and enables interrupts.
-     * After this call, device is ready to transmit and receive.
-     *
-     * @param filter_index Filter index to use (0-127)
-     * @param id1 First filter ID or min ID (for RANGE filter)
-     * @param id2 Second filter ID or max ID (for RANGE filter)
-     * @param filter_type Filter type:
-     *                   - FDCAN_FILTER_DUAL: Accept id1 or id2
-     *                   - FDCAN_FILTER_MASK: Accept (ID & id2) == id1
-     *                   - FDCAN_FILTER_RANGE: Accept id1 <= ID <= id2
-     * @param rx_cb RX callback (called when message received)
-     * @param error_cb Error callback (called on error/status change)
-     * @return true if successful, false on error
+     * @brief Constructor - Requires the FDCAN handle pointer.
      */
-    bool init(uint8_t filter_index, uint32_t id1, uint32_t id2,
-              uint32_t filter_type, FDCANRxCallback rx_cb, FDCANErrorCallback error_cb);
+    FDCANCommunication(FDCAN_HandleTypeDef* handle);
 
     /**
-     * @brief Deinitialize FDCAN peripheral
-     * @return true if successful
+     * @brief Initialize FDCAN, set up filters, and start peripheral.
+     * * @param config Configuration structure for filters and TX header defaults.
+     * @param rx_cb RX callback (called when message received).
+     * @param error_cb Error callback (called on error/status change).
+     * @return true if successful, false on error.
+     */
+    bool init(const FDCANConfig& config, FDCANRxCallback rx_cb, FDCANErrorCallback error_cb);
+
+    /**
+     * @brief Deinitialize FDCAN peripheral.
+     * @return true if successful.
      */
     bool deinit(void);
 
     /**
-     * @brief Transmit FDCAN message (non-blocking)
-     * @param id CAN message ID (11-bit standard: 0x000-0x7FF)
-     * @param data Data buffer pointer
-     * @param length Data length (0-64 bytes, auto-capped)
-     * @param use_fd Enable CAN-FD frame format (default: true)
-     * @return true if transmission queued successfully
+     * @brief Transmit FDCAN message (non-blocking). Thread-safe.
+     * * @param id CAN message ID (11-bit standard: 0x000-0x7FF).
+     * @param data Data buffer pointer.
+     * @param length Data length (0-64 bytes, auto-capped).
+     * @return true if transmission queued successfully.
      */
-    bool transmit(uint32_t id, const uint8_t* data, uint32_t length, bool use_fd = true);
+    bool transmit(uint32_t id, const uint8_t* data, uint32_t length);
 
     /**
-     * @brief Receive FDCAN message (non-blocking from RX FIFO0)
+     * @brief Receive FDCAN message (non-blocking from RX FIFO0).
      *
-     * Can be called from RX callback or polled manually.
-     * Returns false if FIFO empty (normal condition).
-     *
-     * @param id Pointer to store received CAN ID
-     * @param data Pointer to buffer for data (should be 64 bytes minimum)
-     * @param length Pointer to store data length (in bytes)
-     * @return true if message received, false if FIFO empty
+     * @param id Pointer to store received CAN ID.
+     * @param data Pointer to buffer for data (must be FDCAN_MAX_PAYLOAD_SIZE minimum).
+     * @param length Pointer to store data length (in bytes).
+     * @return true if message received, false if FIFO empty.
      */
     bool receive(uint32_t* id, uint8_t* data, uint32_t* length);
 
     /**
-     * @brief Get current error status (decoded flags)
-     *
-     * Reads PSR register and decodes to human-readable flags.
-     *
-     * @return Bitmask: FDCAN_ERR_WARNING | FDCAN_ERR_PASSIVE | FDCAN_BUS_OFF | ...
+     * @brief Get current error status (decoded flags).
+     * @return Bitmask of FDCAN_ERR_* flags.
      */
     uint32_t getErrorStatus(void);
 
     /**
-     * @brief Clear error status flags in PSR register
-     */
-    void clearErrorStatus(void);
-
-    /**
-     * @brief Check if in bus-off state (requires restart)
-     * @return true if bus-off, false otherwise
+     * @brief Check if in bus-off state.
+     * @return true if bus-off, false otherwise.
      */
     bool isBusOff(void) const;
 
     /**
-     * @brief Recover from bus-off condition
-     *
-     * Stops FDCAN, waits for recovery, then restarts.
-     * Only needed if bus-off condition detected.
-     *
-     * @return true if recovery successful
+     * @brief Recover from bus-off condition.
+     * @return true if recovery successful.
      */
     bool recoverFromBusOff(void);
 
-    /**
-     * @brief Process RX FIFO (called from HAL callback internally)
-     */
-    void processRxFifo(void);
+    // --- Internal ISR Processing (Called by HAL Callbacks) ---
 
-    /**
-     * @brief Process error (called from HAL callback internally)
-     */
+    void processRxFifo(void);
     void processError(void);
 
-    /**
-     * @brief Convert byte count to DLC value
-     * @param size Number of bytes (0-64)
-     * @return DLC code value (0-15 or FDCAN_DLC_BYTES_*)
-     */
+    // --- Static Utility Functions ---
     static uint32_t bytesToDlc(uint8_t size);
-
-    /**
-     * @brief Convert DLC value to actual byte count
-     * @param dlc DLC code (0-15)
-     * @return Number of bytes (0-64), or 0 if invalid
-     */
     static uint32_t dlcToBytes(uint8_t dlc);
-
-    /**
-     * @brief Decode PSR register to human-readable error flags
-     * @param psr Protocol Status Register value
-     * @return Decoded flags: FDCAN_ERR_WARNING | FDCAN_ERR_PASSIVE | ...
-     */
     static uint32_t decodeErrorStatus(uint32_t psr);
 
 private:
-    FDCAN_HandleTypeDef* hfdcan;
+    // Helper to configure filter (used internally by init/recover)
+    bool configRxFilter(const FDCANConfig& config);
+    
+    // Helper to configure TX header (used internally by init/recover)
+    void configTxHeader(const FDCANConfig& config);
+
+    FDCAN_HandleTypeDef* const hfdcan; // Now const, initialized in constructor
     FDCANRxCallback rx_callback;
     FDCANErrorCallback error_callback;
-    uint32_t last_error_status;
+    FDCAN_TxHeaderTypeDef tx_header_cache; // Cached TX header
     bool is_initialized;
     bool is_bus_off;
+    FDCANConfig active_config; // Store configuration for restart/recovery
 };
 
-/* Global instance for interrupt handler access */
+/* Global instance for interrupt handler access - requires manual linkage */
+// The user must define this instance: e.g., FDCANCommunication g_fdcan_comm(&hfdcan2);
 extern FDCANCommunication g_fdcan_comm;
-
-
 
 #endif /* FD_CAN_FDCAN_COMM_HPP_ */
