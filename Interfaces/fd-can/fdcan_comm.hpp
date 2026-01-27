@@ -1,7 +1,21 @@
 /*
- * fdcan_comm.hpp
+ * ==============================================================================
+ * FDCAN Communication Library
+ * Copyright (c) 2026 Gaurav Dattatray Tale / Xkalp. All rights reserved.
+ * Portions Copyright (c) 2024 George Yuanji Wang / I-M-Robotics-Lab.
  *
- * Improved FDCAN communication library for STM32G4
+ * This software is provided under the terms of the GNU General Public License 
+ * v3.0 (GPL-3.0). Any redistribution of this source code or binary forms must 
+ * retain the above copyright notice and this attribution without modification.
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ * this list of conditions, and the following disclaimer.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE 
+ * ARE DISCLAIMED. 
+ * ==============================================================================
  */
 
 #ifndef FD_CAN_FDCAN_COMM_HPP_
@@ -10,24 +24,20 @@
 #include <cstdint>
 #include <cstring>
 #include "fdcan.h"
-#include "stm32g4xx_hal_def.h"
-#include "stm32g4xx_hal_fdcan.h"
 
 /* FDCAN Configuration Constants */
 #define FDCAN_MAX_PAYLOAD_SIZE    64U
 
 /* FDCAN Callback Types */
 typedef void (*FDCANRxCallback)(uint32_t id, const uint8_t* data, uint32_t length);
-typedef void (*FDCANErrorCallback)(uint32_t error_flags);
 
-/* FDCAN Error Status Flags (decoded from PSR) */
-#define FDCAN_ERR_WARNING       (1U << 0U)   /* Error warning state (TEC/REC > 96) */
-#define FDCAN_ERR_PASSIVE       (1U << 1U)   /* Error passive state (TEC/REC > 127) */
-#define FDCAN_BUS_OFF           (1U << 2U)   /* Bus-off state - requires restart (TEC > 255) */
-#define FDCAN_ERR_BUS_ACTIVE    (1U << 3U)   /* Back to active state */
-#define FDCAN_ERR_PROTOCOL_ARB  (1U << 4U)   /* Protocol error during arbitration */
-#define FDCAN_ERR_PROTOCOL_DATA (1U << 5U)   /* Protocol error during data phase */
-#define FDCAN_ERR_FIFO0_OVERRUN (1U << 6U)   /* RX FIFO 0 Overrun */
+/* FDCAN Error Status Enum */
+enum FDCANError {
+    FDCAN_ERR_NONE    = 0,   /* No error */
+    FDCAN_ERR_WARNING = 1,   /* Error warning state (TEC/REC > 96) */
+    FDCAN_ERR_PASSIVE = 2,   /* Error passive state (TEC/REC > 127) */
+    FDCAN_BUS_OFF    = 3     /* Bus-off state - requires restart (TEC > 255) */
+};
 
 /**
  * @struct FDCANConfig
@@ -56,12 +66,11 @@ public:
 
     /**
      * @brief Initialize FDCAN, set up filters, and start peripheral.
-     * * @param config Configuration structure for filters and TX header defaults.
+     * @param config Configuration structure for filters and TX header defaults.
      * @param rx_cb RX callback (called when message received).
-     * @param error_cb Error callback (called on error/status change).
      * @return true if successful, false on error.
      */
-    bool init(const FDCANConfig& config, FDCANRxCallback rx_cb, FDCANErrorCallback error_cb);
+    bool init(const FDCANConfig& config, FDCANRxCallback rx_cb);
 
     /**
      * @brief Deinitialize FDCAN peripheral.
@@ -79,20 +88,10 @@ public:
     bool transmit(uint32_t id, const uint8_t* data, uint32_t length);
 
     /**
-     * @brief Receive FDCAN message (non-blocking from RX FIFO0).
-     *
-     * @param id Pointer to store received CAN ID.
-     * @param data Pointer to buffer for data (must be FDCAN_MAX_PAYLOAD_SIZE minimum).
-     * @param length Pointer to store data length (in bytes).
-     * @return true if message received, false if FIFO empty.
+     * @brief Get current error status.
+     * @return FDCANError enum value (prioritized: BUS_OFF > PASSIVE > WARNING > NONE).
      */
-    bool receive(uint32_t* id, uint8_t* data, uint32_t* length);
-
-    /**
-     * @brief Get current error status (decoded flags).
-     * @return Bitmask of FDCAN_ERR_* flags.
-     */
-    uint32_t getErrorStatus(void);
+    FDCANError getErrorStatus(void);
 
     /**
      * @brief Check if in bus-off state.
@@ -106,26 +105,24 @@ public:
      */
     bool recoverFromBusOff(void);
 
+private:
+    // Friend functions for HAL callbacks to access private ISR methods
+    friend void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs);
     // --- Internal ISR Processing (Called by HAL Callbacks) ---
-
+    // Note: These must remain accessible to HAL interrupt handlers
     void processRxFifo(void);
-    void processError(void);
-
-    // --- Static Utility Functions ---
     static uint32_t bytesToDlc(uint8_t size);
     static uint32_t dlcToBytes(uint8_t dlc);
-    static uint32_t decodeErrorStatus(uint32_t psr);
+    static FDCANError decodeErrorStatus(uint32_t psr);
 
-private:
     // Helper to configure filter (used internally by init/recover)
     bool configRxFilter(const FDCANConfig& config);
-    
+
     // Helper to configure TX header (used internally by init/recover)
     void configTxHeader(const FDCANConfig& config);
 
     FDCAN_HandleTypeDef* const hfdcan; // Now const, initialized in constructor
     FDCANRxCallback rx_callback;
-    FDCANErrorCallback error_callback;
     FDCAN_TxHeaderTypeDef tx_header_cache; // Cached TX header
     bool is_initialized;
     bool is_bus_off;
