@@ -17,6 +17,7 @@
 *.project text
 *.cproject text
 *.ioc text
+*.mxproject text
 
 # C/C++ source files (LF enforced)
 *.c text
